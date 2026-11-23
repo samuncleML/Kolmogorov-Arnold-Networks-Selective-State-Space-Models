@@ -110,6 +110,27 @@ Useful knobs:
 - `--groups` (default 4): number of PCMB channel groups (paper's ablation found G=4 best).
 - `--d_state` (default 8): SSM state dimension for the Mamba branches.
 
+## Merged BUSI + BUS-BRA, progressive resizing, mixed precision
+
+```
+# one merged folder  <data_dir>/busi_busbra/{images,masks/0}
+python train.py --data_dir /path/to/data --dataset busi_busbra
+
+# or two separate folders, concatenated on the fly
+python train.py --data_dir /path/to/data --dataset busi bus_bra
+```
+
+- **Merged dataset** (`dataset.MergedBUSDataset`): image/mask pairs are matched by name (`x.png`,
+  `mask_x.png`, `x_mask.png`, or BUS-BRA's `bus_0001-l` -> `mask_0001-l`); images without a mask are
+  skipped with a warning. Each image carries a `source` tag, and the train/val split is stratified by it.
+- **Progressive resizing** (`--prog_resize true`, default): default schedule for 256 px is
+  128 -> 192 -> 256 with 30% / 30% / 40% of the epochs. Override with `--prog_sizes 128 192 256`
+  and `--prog_fractions 0.3 0.3 0.4`. Sizes must be multiples of 32. Validation always runs at the
+  final size. `log.csv` has a `train_size` column.
+- **AMP** (`--amp true`, default; CUDA only): `--amp_dtype fp16` (GradScaler) or `bf16` (Ampere+).
+  The KAN spline layers and the Mamba scan are forced to fp32 inside autocast.
+- `--prog_resize false --amp false` reproduces the previous behaviour.
+
 Outputs (`model.pth`, `log.csv`, `config.yml`) are written to
 `outputs/<dataset>_<arch>/`.
 

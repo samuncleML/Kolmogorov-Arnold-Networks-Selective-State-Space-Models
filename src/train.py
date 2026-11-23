@@ -19,6 +19,14 @@ Implementation details follow the paper:
   - Epochs: 400
   - Train/val/test split: 70/10/20 (this script does train/val; carve out a
     held-out test split yourself if you need one, e.g. via --test_size)
+
+Additions on top of the paper's protocol:
+  - Merged datasets: --dataset accepts one merged folder (e.g. busi_busbra) or
+    several folders (e.g. busi bus_bra); see dataset.MergedBUSDataset.
+  - Progressive resizing (--prog_resize): train at small resolutions first and finish
+    at --input_h/--input_w. Validation is always done at the final resolution.
+  - Automatic mixed precision (--amp): fp16 (+GradScaler) or bf16 autocast on CUDA.
+    The KAN spline layers and the Mamba selective scan stay in fp32 (see kan.py/archs.py).
 """
 
 import argparse
@@ -41,7 +49,7 @@ from tqdm import tqdm
 
 import archs
 import losses
-from dataset import Dataset
+from dataset import MergedBUSDataset, build_merged_samples
 from metrics import iou_score, indicators
 from utils import AverageMeter, str2bool
 
@@ -74,7 +82,9 @@ def parse_args():
     parser.add_argument('--loss', default='BCEDiceLoss', choices=LOSS_NAMES)
 
     # dataset
-    parser.add_argument('--dataset', default='busi', help='dataset name')
+    parser.add_argument('--dataset', default=['busi'], nargs='+',
+                         help='dataset folder name(s) under --data_dir. One merged folder, '
+                              'or several folders to be concatenated (e.g. busi bus_bra)')
     parser.add_argument('--data_dir', default='data', help='dataset root dir')
     parser.add_argument('--img_ext', default='.png')
     parser.add_argument('--mask_ext', default='.png')
@@ -101,6 +111,23 @@ def parse_args():
     parser.add_argument('--early_stopping', default=-1, type=int)
     parser.add_argument('--num_workers', default=4, type=int)
 
+    # automatic mixed precision
+    parser.add_argument('--amp', default=True, type=str2bool,
+                         help='mixed precision (CUDA only; silently off on CPU)')
+    parser.add_argument('--amp_dtype', default='fp16', choices=['fp16', 'bf16'],
+                         help='fp16 uses GradScaler; bf16 needs an Ampere-or-newer GPU')
+
+    # progressive resizing
+    parser.add_argument('--prog_resize', default=True, type=str2bool,
+                         help='train at increasing resolutions, ending at input_h x input_w')
+    parser.add_argument('--prog_sizes', default=None, nargs='+', type=int,
+                         help='square side length per stage, last must equal --input_h. '
+                              'Each must be a multiple of 32. Default: ~1/2, 3/4, 1x of input size '
+                              '(128 192 256 for 256)')
+    parser.add_argument('--prog_fractions', default=None, nargs='+', type=float,
+                         help='fraction of --epochs spent in each stage (must sum to 1). '
+                              'Default: last stage gets 40%%, the rest is split equally')
+
     return parser.parse_args()
 
 
@@ -114,21 +141,86 @@ def seed_torch(seed=1029):
     cudnn.deterministic = True
 
 
-def train_one_epoch(config, loader, model, criterion, optimizer, device):
+def make_train_transform(size):
+    return A.Compose([
+        A.RandomRotate90(),
+        A.HorizontalFlip(),
+        A.Resize(size, size),
+        A.Normalize(),
+    ])
+
+
+def make_train_transform_hw(config):
+    """Original (fixed-size) training transform, used when --prog_resize is off."""
+    return A.Compose([
+        A.RandomRotate90(),
+        A.HorizontalFlip(),
+        A.Resize(config['input_h'], config['input_w']),
+        A.Normalize(),
+    ])
+
+
+def make_val_transform(h, w):
+    return A.Compose([A.Resize(h, w), A.Normalize()])
+
+
+def build_resize_schedule(epochs, final_size, sizes=None, fractions=None):
+    """Return a list with the training resolution for every epoch."""
+    if sizes is None:
+        raw = [final_size * 0.5, final_size * 0.75, final_size]
+        sizes = []
+        for r in raw:
+            v = max(32, int(round(r / 32)) * 32)   # the network needs multiples of 32
+            if v not in sizes:
+                sizes.append(v)
+        sizes[-1] = final_size
+    assert all(sz % 32 == 0 for sz in sizes), f'--prog_sizes must be multiples of 32, got {sizes}'
+    assert sizes[-1] == final_size, f'last --prog_sizes entry ({sizes[-1]}) must equal --input_h ({final_size})'
+    assert sizes == sorted(sizes), f'--prog_sizes should be increasing, got {sizes}'
+
+    if fractions is None:
+        n = len(sizes)
+        fractions = [1.0] if n == 1 else [0.6 / (n - 1)] * (n - 1) + [0.4]
+    assert len(fractions) == len(sizes), '--prog_fractions needs one value per --prog_sizes entry'
+    assert abs(sum(fractions) - 1.0) < 1e-6, f'--prog_fractions must sum to 1, got {sum(fractions)}'
+
+    bounds = np.cumsum(fractions) * epochs
+    schedule = []
+    for e in range(epochs):
+        idx = int(np.searchsorted(bounds, e, side='right'))
+        schedule.append(sizes[min(idx, len(sizes) - 1)])
+    schedule[-1] = sizes[-1]   # the last epoch always runs at the final resolution
+    return schedule
+
+
+def make_grad_scaler(enabled):
+    try:
+        return torch.amp.GradScaler('cuda', enabled=enabled)       # torch >= 2.3
+    except (AttributeError, TypeError):
+        return torch.cuda.amp.GradScaler(enabled=enabled)          # torch 2.0 - 2.2
+
+
+def train_one_epoch(config, loader, model, criterion, optimizer, device, amp, scaler):
     avg = {'loss': AverageMeter(), 'iou': AverageMeter()}
     model.train()
     pbar = tqdm(total=len(loader))
     for input_, target, _ in loader:
-        input_ = input_.to(device)
-        target = target.to(device)
+        input_ = input_.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
 
-        output = model(input_)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, dtype=amp['dtype'], enabled=amp['enabled']):
+            output = model(input_)
+        # loss in fp32: Dice sums over H*W elements, which can overflow fp16
+        output = output.float()
         loss = criterion(output, target)
-        iou, dice, _ = iou_score(output, target)
 
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+        # no-ops when the scaler is disabled (fp32 or bf16)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+
+        iou, dice, _ = iou_score(output.detach(), target)
 
         avg['loss'].update(loss.item(), input_.size(0))
         avg['iou'].update(iou, input_.size(0))
@@ -138,16 +230,18 @@ def train_one_epoch(config, loader, model, criterion, optimizer, device):
     return OrderedDict([('loss', avg['loss'].avg), ('iou', avg['iou'].avg)])
 
 
-def validate(config, loader, model, criterion, device):
+def validate(config, loader, model, criterion, device, amp):
     avg = {'loss': AverageMeter(), 'iou': AverageMeter(), 'dice': AverageMeter()}
     model.eval()
     with torch.no_grad():
         pbar = tqdm(total=len(loader))
         for input_, target, _ in loader:
-            input_ = input_.to(device)
-            target = target.to(device)
+            input_ = input_.to(device, non_blocking=True)
+            target = target.to(device, non_blocking=True)
 
-            output = model(input_)
+            with torch.autocast(device_type=device.type, dtype=amp['dtype'], enabled=amp['enabled']):
+                output = model(input_)
+            output = output.float()
             loss = criterion(output, target)
             iou, dice, _ = iou_score(output, target)
 
@@ -167,7 +261,7 @@ def main():
     seed_torch(config['dataseed'])
 
     if config['name'] is None:
-        config['name'] = f"{config['dataset']}_{config['arch']}"
+        config['name'] = f"{'+'.join(config['dataset'])}_{config['arch']}"
 
     output_dir = config['output_dir']
     exp_name = config['name']
@@ -184,6 +278,19 @@ def main():
     cudnn.benchmark = True
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print('Using device:', device)
+
+    # automatic mixed precision
+    amp_enabled = bool(config['amp']) and device.type == 'cuda'
+    amp_dtype = torch.float16 if config['amp_dtype'] == 'fp16' else torch.bfloat16
+    if amp_enabled and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        print('bf16 is not supported on this GPU -> falling back to fp16')
+        amp_dtype = torch.float16
+    if config['amp'] and not amp_enabled:
+        print('AMP requested but no CUDA device found -> running in fp32')
+    # GradScaler is only needed for fp16 (bf16 has fp32's exponent range)
+    scaler = make_grad_scaler(enabled=amp_enabled and amp_dtype == torch.float16)
+    amp = {'enabled': amp_enabled, 'dtype': amp_dtype}
+    print(f"AMP: {'on (' + str(amp_dtype).split('.')[-1] + ')' if amp_enabled else 'off'}")
 
     # loss
     if config['loss'] == 'BCEWithLogitsLoss':
@@ -233,48 +340,63 @@ def main():
         scheduler = None
 
     # data
-    img_dir = os.path.join(config['data_dir'], config['dataset'], 'images')
-    mask_dir = os.path.join(config['data_dir'], config['dataset'], 'masks')
+    samples = build_merged_samples(config['data_dir'], config['dataset'],
+                                    img_ext=config['img_ext'], mask_ext=config['mask_ext'],
+                                    num_classes=config['num_classes'])
 
-    img_ids = sorted(glob(os.path.join(img_dir, '*' + config['img_ext'])))
-    img_ids = [os.path.splitext(os.path.basename(p))[0] for p in img_ids]
-    print(f'Loaded {len(img_ids)} images from {img_dir}')
-    assert len(img_ids) > 0, f'No images found in {img_dir}. Check --data_dir / --dataset.'
+    # stratify by source so train and val both contain BUSI and BUS-BRA in the same proportions
+    sources = [smp.source for smp in samples]
+    source_counts = {k: sources.count(k) for k in set(sources)}
+    stratify = sources if len(source_counts) > 1 and min(source_counts.values()) >= 2 else None
+    train_samples, val_samples = train_test_split(samples, test_size=config['test_size'],
+                                                   random_state=config['dataseed'],
+                                                   stratify=stratify)
+    print(f'Train: {len(train_samples)}  Val: {len(val_samples)}')
 
-    train_ids, val_ids = train_test_split(img_ids, test_size=config['test_size'],
-                                           random_state=config['dataseed'])
+    # progressive resizing schedule: one training resolution per epoch
+    if config['prog_resize']:
+        assert config['input_h'] == config['input_w'], 'progressive resizing assumes square input'
+        schedule = build_resize_schedule(config['epochs'], config['input_h'],
+                                          config['prog_sizes'], config['prog_fractions'])
+        print('Progressive resizing schedule (epochs per size):',
+              {sz: schedule.count(sz) for sz in sorted(set(schedule))})
+    else:
+        schedule = [None] * config['epochs']
 
-    train_transform = A.Compose([
-        A.RandomRotate90(),
-        A.HorizontalFlip(),
-        A.Resize(config['input_h'], config['input_w']),
-        A.Normalize(),
-    ])
-    val_transform = A.Compose([
-        A.Resize(config['input_h'], config['input_w']),
-        A.Normalize(),
-    ])
+    first_size = schedule[0] or config['input_h']
+    train_dataset = MergedBUSDataset(train_samples, config['num_classes'],
+                                      transform=make_train_transform(first_size)
+                                      if config['prog_resize'] else make_train_transform_hw(config))
+    # validation always runs at the final resolution so val_iou is comparable across epochs
+    val_dataset = MergedBUSDataset(val_samples, config['num_classes'],
+                                    transform=make_val_transform(config['input_h'], config['input_w']))
 
-    train_dataset = Dataset(train_ids, img_dir, mask_dir, config['img_ext'], config['mask_ext'],
-                             config['num_classes'], transform=train_transform)
-    val_dataset = Dataset(val_ids, img_dir, mask_dir, config['img_ext'], config['mask_ext'],
-                           config['num_classes'], transform=val_transform)
-
+    # persistent_workers must stay False: workers are re-created every epoch, which is what
+    # lets a changed train_dataset.transform (new resize) reach them.
     train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=config['batch_size'],
                                                 shuffle=True, num_workers=config['num_workers'],
-                                                drop_last=True)
+                                                drop_last=True, persistent_workers=False,
+                                                pin_memory=device.type == 'cuda')
     val_loader = torch.utils.data.DataLoader(val_dataset, batch_size=config['batch_size'],
                                               shuffle=False, num_workers=config['num_workers'],
-                                              drop_last=False)
+                                              drop_last=False, persistent_workers=False,
+                                              pin_memory=device.type == 'cuda')
 
-    log = OrderedDict([('epoch', []), ('lr', []), ('loss', []), ('iou', []),
+    log = OrderedDict([('epoch', []), ('lr', []), ('train_size', []), ('loss', []), ('iou', []),
                         ('val_loss', []), ('val_iou', []), ('val_dice', [])])
 
     best_iou, best_dice, trigger = 0, 0, 0
+    current_size = first_size
     for epoch in range(config['epochs']):
-        print(f"Epoch [{epoch}/{config['epochs']}]")
-        train_log = train_one_epoch(config, train_loader, model, criterion, optimizer, device)
-        val_log = validate(config, val_loader, model, criterion, device)
+        size = schedule[epoch] or config['input_h']
+        if config['prog_resize'] and size != current_size:
+            train_dataset.transform = make_train_transform(size)
+            current_size = size
+            print(f'=> progressive resizing: training at {size}x{size} from epoch {epoch}')
+        print(f"Epoch [{epoch}/{config['epochs']}] (train size {current_size})")
+        train_log = train_one_epoch(config, train_loader, model, criterion, optimizer, device,
+                                     amp, scaler)
+        val_log = validate(config, val_loader, model, criterion, device, amp)
 
         if config['scheduler'] == 'CosineAnnealingLR':
             scheduler.step()
@@ -286,6 +408,7 @@ def main():
 
         log['epoch'].append(epoch)
         log['lr'].append([g['lr'] for g in optimizer.param_groups][0])
+        log['train_size'].append(current_size)
         log['loss'].append(train_log['loss'])
         log['iou'].append(train_log['iou'])
         log['val_loss'].append(val_log['loss'])

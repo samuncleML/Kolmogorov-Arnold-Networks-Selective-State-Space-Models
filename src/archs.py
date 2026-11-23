@@ -261,23 +261,29 @@ class MinimalMamba1D(nn.Module):
 
         x_dbl = self.x_proj(x_in)  # (B, L, dt_rank + 2*d_state)
         dt, Bm, Cm = torch.split(x_dbl, [self.dt_rank, self.d_state, self.d_state], dim=-1)
-        dt = F.softplus(self.dt_proj(dt))  # (B, L, d_inner)
+        dt = self.dt_proj(dt)  # (B, L, d_inner)
 
-        A = -torch.exp(self.A_log)  # (d_inner, d_state)
+        # The discretisation + recurrence runs in fp32 even under torch.autocast (AMP):
+        # the state `h` accumulates over L steps and exp(dt*A) can underflow in fp16.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            dt = F.softplus(dt.float())
+            Bm, Cm, x_f = Bm.float(), Cm.float(), x_in.float()
 
-        # discretize: dA = exp(dt * A), dB = dt * B
-        dA = torch.exp(dt.unsqueeze(-1) * A.unsqueeze(0).unsqueeze(0))  # (B, L, d_inner, d_state)
-        dB = dt.unsqueeze(-1) * Bm.unsqueeze(2)  # (B, L, d_inner, d_state)
-        dBx = dB * x_in.unsqueeze(-1)  # (B, L, d_inner, d_state)
+            A = -torch.exp(self.A_log.float())  # (d_inner, d_state)
 
-        h = torch.zeros(B, self.d_inner, self.d_state, device=x.device, dtype=x.dtype)
-        ys = []
-        for t in range(L):
-            h = dA[:, t] * h + dBx[:, t]
-            y_t = torch.einsum('bdn,bn->bd', h, Cm[:, t])
-            ys.append(y_t)
-        y = torch.stack(ys, dim=1)  # (B, L, d_inner)
-        y = y + x_in * self.D
+            # discretize: dA = exp(dt * A), dB = dt * B
+            dA = torch.exp(dt.unsqueeze(-1) * A.unsqueeze(0).unsqueeze(0))  # (B, L, d_inner, d_state)
+            dB = dt.unsqueeze(-1) * Bm.unsqueeze(2)  # (B, L, d_inner, d_state)
+            dBx = dB * x_f.unsqueeze(-1)  # (B, L, d_inner, d_state)
+
+            h = torch.zeros(B, self.d_inner, self.d_state, device=x.device, dtype=torch.float32)
+            ys = []
+            for t in range(L):
+                h = dA[:, t] * h + dBx[:, t]
+                y_t = torch.einsum('bdn,bn->bd', h, Cm[:, t])
+                ys.append(y_t)
+            y = torch.stack(ys, dim=1)  # (B, L, d_inner)
+            y = y + x_f * self.D.float()
 
         y = y * self.act(z)
         out = self.out_proj(y)

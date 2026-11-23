@@ -153,11 +153,16 @@ class KANLinear(torch.nn.Module):
     def forward(self, x: torch.Tensor):
         assert x.dim() == 2 and x.size(1) == self.in_features
 
-        base_output = F.linear(self.base_activation(x), self.base_weight)
-        spline_output = F.linear(
-            self.b_splines(x).view(x.size(0), -1),
-            self.scaled_spline_weight.view(self.out_features, -1),
-        )
+        # Always run in fp32, even inside torch.autocast (AMP): the B-spline
+        # recursion compares x against knot boundaries and divides by small knot
+        # gaps, which fp16 cannot resolve reliably.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            base_output = F.linear(self.base_activation(x), self.base_weight)
+            spline_output = F.linear(
+                self.b_splines(x).view(x.size(0), -1),
+                self.scaled_spline_weight.view(self.out_features, -1),
+            )
         return base_output + spline_output
 
     @torch.no_grad()
