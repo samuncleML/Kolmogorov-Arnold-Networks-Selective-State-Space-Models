@@ -1,0 +1,69 @@
+--- /home/claude/Breast-Cancer-App/KM_Unet/src/dataset.py	2026-12-13 17:46:21.698544839 +0000
++++ KM_Unet/src/dataset.py	2026-12-18 20:21:43.827632146 +0000
+@@ -7,7 +7,8 @@
+ 
+ 
+ class Dataset(torch.utils.data.Dataset):
+-    def __init__(self, img_ids, img_dir, mask_dir, img_ext, mask_ext, num_classes, transform=None):
++    def __init__(self, img_ids, img_dir, mask_dir, img_ext, mask_ext, num_classes, transform=None,
++                 skip_missing_masks=True, skip_empty_masks=False, verbose=True):
+         """
+         Args:
+             img_ids (list): Image ids.
+@@ -17,6 +18,9 @@
+             mask_ext (str): Mask file extension.
+             num_classes (int): Number of classes.
+             transform (Compose, optional): Compose transforms of albumentations. Defaults to None.
++            skip_missing_masks (bool): drop images whose mask file is missing (default True).
++            skip_empty_masks (bool): also drop images whose mask is completely blank (default False).
++            verbose (bool): print how many images were skipped.
+         
+         Note:
+             Make sure to put the files as the following structure:
+@@ -41,7 +45,6 @@
+                 |   ├── ...
+                 ...
+         """
+-        self.img_ids = img_ids
+         self.img_dir = img_dir
+         self.mask_dir = mask_dir
+         self.img_ext = img_ext
+@@ -49,6 +52,38 @@
+         self.num_classes = num_classes
+         self.transform = transform
+ 
++        # Skip images that have no mask (and optionally images whose mask is blank).
++        kept, missing, empty = [], [], []
++        for img_id in img_ids:
++            mask_paths = [os.path.join(mask_dir, str(i), img_id + mask_ext) for i in range(num_classes)]
++            if skip_missing_masks and not all(os.path.isfile(p) for p in mask_paths):
++                missing.append(img_id)
++                continue
++            if skip_empty_masks:
++                blank = True
++                for p in mask_paths:
++                    m = cv2.imread(p, cv2.IMREAD_GRAYSCALE)
++                    if m is not None and (m > 0).any():
++                        blank = False
++                        break
++                if blank:
++                    empty.append(img_id)
++                    continue
++            kept.append(img_id)
++        if img_ids and not kept:
++            ex = os.path.join(mask_dir, '0', img_ids[0] + mask_ext)
++            raise RuntimeError(f'[Dataset] all {len(img_ids)} images were skipped (no mask found). Masks are expected at '
++                               f'<mask_dir>/<class index>/<image id><mask_ext>, e.g. {ex}')
++        if verbose and missing and len(missing) > 0.2 * len(img_ids):
++            print(f'[Dataset] WARNING: {len(missing)}/{len(img_ids)} images have no mask - check the mask folder/naming. '
++                  f'First expected path: {os.path.join(mask_dir, "0", missing[0] + mask_ext)}')
++        if verbose and (missing or empty):
++            print(f'[Dataset] kept {len(kept)}/{len(img_ids)} images | skipped {len(missing)} without a mask'
++                  f'{f" and {len(empty)} with a blank mask" if skip_empty_masks else ""}')
++        self.skipped_missing = missing
++        self.skipped_empty = empty
++        self.img_ids = kept
++
+     def __len__(self):
+         return len(self.img_ids)
+ 
