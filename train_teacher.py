@@ -1,0 +1,91 @@
+"""Stage 1: train the U-Net++ teacher (pretrained encoder) on the SAME train split the student uses.
+
+    pip install segmentation-models-pytorch
+    python train_teacher.py --dataset busi --data_dir data --epochs 100 --amp
+"""
+import argparse
+import csv
+import os
+import time
+
+import torch
+import segmentation_models_pytorch as smp
+from torch.cuda.amp import GradScaler, autocast
+
+from kd_common import build_loaders, evaluate, seed_all, seg_loss, warmup_cosine
+
+
+def parse():
+    p = argparse.ArgumentParser()
+    p.add_argument('--dataset', default='busi')
+    p.add_argument('--data_dir', default='data')
+    p.add_argument('--output_dir', default='outputs')
+    p.add_argument('--name', default='teacher_unetpp_resnet34')
+    p.add_argument('--encoder', default='resnet34')
+    p.add_argument('--encoder_weights', default='imagenet')
+    p.add_argument('--epochs', type=int, default=100)
+    p.add_argument('--batch_size', type=int, default=8)
+    p.add_argument('--input_size', type=int, default=256)     # must be divisible by 32
+    p.add_argument('--lr', type=float, default=3e-4)
+    p.add_argument('--weight_decay', type=float, default=1e-4)
+    p.add_argument('--warmup', type=int, default=5)
+    p.add_argument('--dataseed', type=int, default=2981)      # same default as train.py
+    p.add_argument('--seed', type=int, default=1029)
+    p.add_argument('--aug', default='repo', choices=['repo', 'ultrasound'])
+    p.add_argument('--skip_empty_masks', action='store_true', help='drop images whose mask is blank (normal cases)')
+    p.add_argument('--num_workers', type=int, default=4)
+    p.add_argument('--amp', action='store_true')
+    return p.parse_args()
+
+
+def main():
+    args = parse()
+    seed_all(args.seed)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    out = os.path.join(args.output_dir, args.name)
+    os.makedirs(out, exist_ok=True)
+
+    train_loader, val_loader = build_loaders(args)
+    model = smp.UnetPlusPlus(encoder_name=args.encoder, encoder_weights=args.encoder_weights,
+                             in_channels=3, classes=1).to(device)
+    print(f'teacher parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
+
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    sched = warmup_cosine(opt, args.warmup, args.epochs)
+    scaler = GradScaler(enabled=args.amp)
+
+    best, log_path = -1.0, os.path.join(out, 'log.csv')
+    with open(log_path, 'w', newline='') as f:
+        csv.writer(f).writerow(['epoch', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
+
+    for epoch in range(args.epochs):
+        model.train()
+        t0, run, n = time.time(), 0.0, 0
+        for x, y, _ in train_loader:
+            x, y = x.to(device), y.to(device)
+            with autocast(enabled=args.amp):
+                loss = seg_loss(model(x), y)
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            scaler.step(opt)
+            scaler.update()
+            run += loss.item() * x.size(0)
+            n += x.size(0)
+        sched.step()
+
+        m = evaluate(model, val_loader, device)
+        print(f'epoch {epoch + 1}/{args.epochs} loss {run / n:.4f} | val IoU {m["iou"]:.4f} Dice {m["dice"]:.4f} '
+              f'pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f} | {time.time() - t0:.0f}s')
+        with open(log_path, 'a', newline='') as f:
+            csv.writer(f).writerow([epoch + 1, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
+        if m['iou'] > best:
+            best = m['iou']
+            torch.save({'model': model.state_dict(), 'encoder': args.encoder, 'val': m, 'epoch': epoch + 1},
+                       os.path.join(out, 'teacher_best.pth'))
+    print(f'best teacher val IoU (per-image, lesion images): {best:.4f}')
+
+
+if __name__ == '__main__':
+    main()
