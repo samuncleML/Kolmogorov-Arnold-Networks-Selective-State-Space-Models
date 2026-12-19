@@ -12,7 +12,10 @@ os.environ.setdefault('ALBUMENTATIONS_DISABLE_VERSION_CHECK', '1')
 import albumentations as A
 import numpy as np
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DistributedSampler, Subset
 from sklearn.model_selection import train_test_split
 
 from src.dataset import Dataset
@@ -25,6 +28,49 @@ def seed_all(seed=1029):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
     torch.backends.cudnn.deterministic = True
+
+
+# ----------------------------------------------------------------------------- multi-GPU (DDP) helpers
+def dist_setup():
+    """Initialise DistributedDataParallel when launched with torchrun (WORLD_SIZE > 1).
+    Returns (rank, world_size, local_rank, device). Without torchrun it falls back to one process / one device."""
+    world = int(os.environ.get('WORLD_SIZE', '1'))
+    if world > 1:
+        rank, local = int(os.environ['RANK']), int(os.environ['LOCAL_RANK'])
+        if torch.cuda.is_available():
+            torch.cuda.set_device(local)
+            dist.init_process_group('nccl')
+            return rank, world, local, torch.device('cuda', local)
+        dist.init_process_group('gloo')
+        return rank, world, local, torch.device('cpu')
+    return 0, 1, 0, torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+def dist_cleanup():
+    if dist.is_available() and dist.is_initialized():
+        dist.destroy_process_group()
+
+
+def wrap_ddp(model, local, world, find_unused=False, sync_bn=True):
+    """SyncBatchNorm (GPU only) + DistributedDataParallel; no-op for a single process."""
+    if world <= 1:
+        return model
+    cuda = next(model.parameters()).is_cuda
+    if sync_bn and cuda:
+        model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+    return DDP(model, device_ids=[local] if cuda else None, find_unused_parameters=find_unused)
+
+
+def unwrap(model):
+    return model.module if isinstance(model, DDP) else model
+
+
+def reduce_sum(vals, device, world):
+    """Sum a list of numbers over all processes."""
+    t = torch.tensor(vals, dtype=torch.float64, device=device)
+    if world > 1:
+        dist.all_reduce(t, op=dist.ReduceOp.SUM)
+    return t.tolist()
 
 
 # ----------------------------------------------------------------------------- data
@@ -63,19 +109,29 @@ def build_transforms(size, aug='repo'):
     return train_t, val_t
 
 
-def build_loaders(args, img_ext='.png', mask_ext='.png'):
+def build_loaders(args, img_ext='.png', mask_ext='.png', rank=0, world=1):
+    """--batch_size is PER GPU. With world > 1 the train set is split across processes with a DistributedSampler
+    (call train_loader.sampler.set_epoch(epoch) every epoch) and the validation set is sharded by index."""
     img_dir, mask_dir, train_ids, val_ids = get_splits(args.data_dir, args.dataset, args.dataseed, img_ext)
     train_t, val_t = build_transforms(args.input_size, args.aug)
     skip_empty = getattr(args, 'skip_empty_masks', False)
     mk = lambda ids, tf: Dataset(ids, img_dir, mask_dir, img_ext, mask_ext, 1, transform=tf,
                                  skip_missing_masks=True, skip_empty_masks=skip_empty)
-    train_loader = torch.utils.data.DataLoader(
-        mk(train_ids, train_t), batch_size=args.batch_size, shuffle=True,
-        num_workers=args.num_workers, drop_last=True)
-    val_loader = torch.utils.data.DataLoader(
-        mk(val_ids, val_t), batch_size=args.batch_size, shuffle=False,
-        num_workers=args.num_workers, drop_last=False)
-    print(f'train: {len(train_loader.dataset)} images | val: {len(val_loader.dataset)} images')
+    train_ds, val_ds = mk(train_ids, train_t), mk(val_ids, val_t)
+    n_train, n_val = len(train_ds), len(val_ds)
+    if world > 1:
+        sampler = DistributedSampler(train_ds, num_replicas=world, rank=rank, shuffle=True, drop_last=True)
+        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=args.batch_size, sampler=sampler,
+                                                   num_workers=args.num_workers, drop_last=True)
+        val_ds = Subset(val_ds, list(range(rank, n_val, world)))          # each process evaluates its own shard
+    else:
+        train_loader = torch.utils.data.DataLoader(train_ds, batch_size=args.batch_size, shuffle=True,
+                                                   num_workers=args.num_workers, drop_last=True)
+    val_loader = torch.utils.data.DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
+                                             num_workers=args.num_workers, drop_last=False)
+    if rank == 0:
+        print(f'train: {n_train} images | val: {n_val} images | GPUs: {world} | batch per GPU: {args.batch_size} '
+              f'(effective {args.batch_size * world})')
     return train_loader, val_loader
 
 
@@ -100,9 +156,8 @@ def kd_term(s_logits, t_logits, T=3.0):
 
 # ----------------------------------------------------------------------------- metrics
 @torch.no_grad()
-def evaluate(model, loader, device, thr=0.5, min_fp_pixels=1):
-    """Returns per-image mean IoU/Dice on lesion images, pooled IoU, and the false-positive rate
-    on normal (empty-mask) images = share of normal images where >= min_fp_pixels pixels are predicted."""
+def eval_stats(model, loader, device, thr=0.5, min_fp_pixels=1):
+    """Raw per-shard statistics (so they can be combined across GPUs)."""
     model.eval()
     ious, dices = [], []
     tot_i = tot_u = 0.0
@@ -123,14 +178,33 @@ def evaluate(model, loader, device, thr=0.5, min_fp_pixels=1):
         tot_u += union.sum().item()
         n_normal += (~has).sum().item()
         n_normal_fp += ((~has) & (ps >= min_fp_pixels)).sum().item()
+    return {'ious': ious, 'dices': dices, 'tot_i': tot_i, 'tot_u': tot_u, 'n_normal': n_normal, 'n_fp': n_normal_fp}
+
+
+def reduce_stats(stats_list):
+    ious = [v for s in stats_list for v in s['ious']]
+    dices = [v for s in stats_list for v in s['dices']]
+    tot_i, tot_u = sum(s['tot_i'] for s in stats_list), sum(s['tot_u'] for s in stats_list)
+    n_normal, n_fp = sum(s['n_normal'] for s in stats_list), sum(s['n_fp'] for s in stats_list)
     return {
         'iou': float(np.mean(ious)) if ious else 0.0,            # per-image mean, lesion images only
         'dice': float(np.mean(dices)) if dices else 0.0,
         'iou_pooled': tot_i / max(tot_u, 1.0),                   # dataset-level (closer to train.py's metric)
-        'fp_rate_normal': (n_normal_fp / n_normal) if n_normal else float('nan'),
+        'fp_rate_normal': (n_fp / n_normal) if n_normal else float('nan'),
         'n_lesion': len(ious),
         'n_normal': n_normal,
     }
+
+
+def evaluate(model, loader, device, thr=0.5, min_fp_pixels=1, world=1):
+    """Evaluate on this process's shard and combine over all GPUs (every process must call it).
+    Pass the UNWRAPPED model (unwrap(model)) so no DDP collectives run in the forward pass."""
+    st = eval_stats(model, loader, device, thr, min_fp_pixels)
+    if world > 1:
+        gathered = [None] * world
+        dist.all_gather_object(gathered, st)
+        return reduce_stats(gathered)
+    return reduce_stats([st])
 
 
 def warmup_cosine(optimizer, warmup, total, min_ratio=0.01):

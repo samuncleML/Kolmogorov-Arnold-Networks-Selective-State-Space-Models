@@ -1,7 +1,10 @@
 """Stage 1: train the U-Net++ teacher (pretrained encoder) on the SAME train split the student uses.
 
     pip install segmentation-models-pytorch
-    python train_teacher.py --dataset busi --data_dir data --epochs 100 --amp
+    # one GPU
+    python train_teacher.py --dataset busi_busbra --data_dir data --epochs 50 --amp
+    # all GPUs on the machine (e.g. Kaggle T4 x2); --batch_size is PER GPU
+    torchrun --standalone --nproc_per_node=2 train_teacher.py --dataset busi_busbra --data_dir data --epochs 50 --amp
 """
 import argparse
 import csv
@@ -12,19 +15,20 @@ import torch
 import segmentation_models_pytorch as smp
 from torch.cuda.amp import GradScaler, autocast
 
-from kd_common import build_loaders, evaluate, seed_all, seg_loss, warmup_cosine
+from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, reduce_sum, seed_all, seg_loss,
+                       unwrap, warmup_cosine, wrap_ddp)
 
 
 def parse():
     p = argparse.ArgumentParser()
-    p.add_argument('--dataset', default='busi')
+    p.add_argument('--dataset', default='busi_busbra')
     p.add_argument('--data_dir', default='data')
     p.add_argument('--output_dir', default='outputs')
     p.add_argument('--name', default='teacher_unetpp_resnet34')
     p.add_argument('--encoder', default='resnet34')
     p.add_argument('--encoder_weights', default='imagenet')
     p.add_argument('--epochs', type=int, default=100)
-    p.add_argument('--batch_size', type=int, default=8)
+    p.add_argument('--batch_size', type=int, default=8, help='per GPU')
     p.add_argument('--input_size', type=int, default=256)     # must be divisible by 32
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--weight_decay', type=float, default=1e-4)
@@ -33,36 +37,43 @@ def parse():
     p.add_argument('--seed', type=int, default=1029)
     p.add_argument('--aug', default='repo', choices=['repo', 'ultrasound'])
     p.add_argument('--skip_empty_masks', action='store_true', help='drop images whose mask is blank (normal cases)')
-    p.add_argument('--num_workers', type=int, default=4)
+    p.add_argument('--num_workers', type=int, default=2, help='per GPU process')
     p.add_argument('--amp', action='store_true')
+    p.add_argument('--no_find_unused', action='store_true', help='DDP: faster, but errors if some parameters get no gradient')
     return p.parse_args()
 
 
 def main():
     args = parse()
-    seed_all(args.seed)
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    rank, world, local, device = dist_setup()
+    seed_all(args.seed + rank)
+    main_proc = rank == 0
     out = os.path.join(args.output_dir, args.name)
     os.makedirs(out, exist_ok=True)
 
-    train_loader, val_loader = build_loaders(args)
+    train_loader, val_loader = build_loaders(args, rank=rank, world=world)
     model = smp.UnetPlusPlus(encoder_name=args.encoder, encoder_weights=args.encoder_weights,
                              in_channels=3, classes=1).to(device)
-    print(f'teacher parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
+    if main_proc:
+        print(f'teacher parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
+    model = wrap_ddp(model, local, world, find_unused=not args.no_find_unused)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = warmup_cosine(opt, args.warmup, args.epochs)
     scaler = GradScaler(enabled=args.amp)
 
     best, log_path = -1.0, os.path.join(out, 'log.csv')
-    with open(log_path, 'w', newline='') as f:
-        csv.writer(f).writerow(['epoch', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
+    if main_proc:
+        with open(log_path, 'w', newline='') as f:
+            csv.writer(f).writerow(['epoch', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
 
     for epoch in range(args.epochs):
+        if hasattr(train_loader.sampler, 'set_epoch'):
+            train_loader.sampler.set_epoch(epoch)
         model.train()
         t0, run, n = time.time(), 0.0, 0
         for x, y, _ in train_loader:
-            x, y = x.to(device), y.to(device)
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             with autocast(enabled=args.amp):
                 loss = seg_loss(model(x), y)
             opt.zero_grad(set_to_none=True)
@@ -74,17 +85,21 @@ def main():
             run += loss.item() * x.size(0)
             n += x.size(0)
         sched.step()
+        run, n = reduce_sum([run, n], device, world)
 
-        m = evaluate(model, val_loader, device)
-        print(f'epoch {epoch + 1}/{args.epochs} loss {run / n:.4f} | val IoU {m["iou"]:.4f} Dice {m["dice"]:.4f} '
-              f'pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f} | {time.time() - t0:.0f}s')
-        with open(log_path, 'a', newline='') as f:
-            csv.writer(f).writerow([epoch + 1, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
-        if m['iou'] > best:
-            best = m['iou']
-            torch.save({'model': model.state_dict(), 'encoder': args.encoder, 'val': m, 'epoch': epoch + 1},
-                       os.path.join(out, 'teacher_best.pth'))
-    print(f'best teacher val IoU (per-image, lesion images): {best:.4f}')
+        m = evaluate(unwrap(model), val_loader, device, world=world)     # all processes take part
+        if main_proc:
+            print(f'epoch {epoch + 1}/{args.epochs} loss {run / n:.4f} | val IoU {m["iou"]:.4f} Dice {m["dice"]:.4f} '
+                  f'pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f} | {time.time() - t0:.0f}s', flush=True)
+            with open(log_path, 'a', newline='') as f:
+                csv.writer(f).writerow([epoch + 1, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
+            if m['iou'] > best:
+                best = m['iou']
+                torch.save({'model': unwrap(model).state_dict(), 'encoder': args.encoder, 'val': m, 'epoch': epoch + 1},
+                           os.path.join(out, 'teacher_best.pth'))
+    if main_proc:
+        print(f'best teacher val IoU (per-image, lesion images): {best:.4f}')
+    dist_cleanup()
 
 
 if __name__ == '__main__':

@@ -5,6 +5,10 @@
 
 Baseline (no distillation, same script, same everything else):  --lam_start 0
 The architecture is built exactly the way train.py builds it; src/archs.py is not modified.
+
+Both GPUs (e.g. Kaggle T4 x2): replace `python distill_student.py` with
+    torchrun --standalone --nproc_per_node=2 distill_student.py ...
+--batch_size is PER GPU (effective batch = batch_size x number of GPUs).
 """
 import argparse
 import csv
@@ -16,7 +20,8 @@ import segmentation_models_pytorch as smp
 from torch.cuda.amp import GradScaler, autocast
 
 from src import archs
-from kd_common import build_loaders, evaluate, kd_term, seed_all, seg_loss, warmup_cosine
+from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, kd_term, reduce_sum, seed_all,
+                       seg_loss, unwrap, warmup_cosine, wrap_ddp)
 
 
 def str2bool(v):
@@ -31,12 +36,12 @@ def parse():
     p.add_argument('--output_dir', default='outputs')
     p.add_argument('--name', default=None)
     p.add_argument('--input_size', type=int, default=256)
-    p.add_argument('--batch_size', type=int, default=8)
+    p.add_argument('--batch_size', type=int, default=8, help='per GPU')
     p.add_argument('--dataseed', type=int, default=2981)
     p.add_argument('--seed', type=int, default=1029)
     p.add_argument('--aug', default='repo', choices=['repo', 'ultrasound'])
     p.add_argument('--skip_empty_masks', action='store_true', help='drop images whose mask is blank (normal cases)')
-    p.add_argument('--num_workers', type=int, default=4)
+    p.add_argument('--num_workers', type=int, default=2, help='per GPU process')
     # student (same arguments train.py passes)
     p.add_argument('--arch', default='KMPUNet')
     p.add_argument('--base_channels', type=int, default=8)
@@ -51,6 +56,7 @@ def parse():
     p.add_argument('--weight_decay', type=float, default=1e-4)
     p.add_argument('--warmup', type=int, default=5)
     p.add_argument('--clip', type=float, default=1.0)
+    p.add_argument('--no_find_unused', action='store_true', help='DDP: faster, but errors if some parameters get no gradient')
     p.add_argument('--amp', action='store_true', help='fp16 autocast; try without it first (Mamba scan may be unstable)')
     # distillation
     p.add_argument('--teacher_ckpt', default=None)
@@ -73,8 +79,9 @@ def lam_at(epoch, a):
 
 def main():
     a = parse()
-    seed_all(a.seed)
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    rank, world, local, device = dist_setup()
+    seed_all(a.seed + rank)
+    main_proc = rank == 0
     use_kd = a.lam_start > 0
     if use_kd and not a.teacher_ckpt:
         raise SystemExit('--teacher_ckpt is required when --lam_start > 0')
@@ -82,43 +89,49 @@ def main():
     out = os.path.join(a.output_dir, name)
     os.makedirs(out, exist_ok=True)
 
-    train_loader, val_loader = build_loaders(a)
+    train_loader, val_loader = build_loaders(a, rank=rank, world=world)
 
     student = archs.__dict__[a.arch](
         a.num_classes, a.input_channels, False,           # deep_supervision must be False here
         base_channels=a.base_channels, groups=a.groups, d_state=a.d_state,
         embed_dims=[128, 160, 256], no_kan=a.no_kan,
     ).to(device)
-    print(f'student parameters: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M')
+    if main_proc:
+        print(f'student parameters: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M')
+    student = wrap_ddp(student, local, world, find_unused=not a.no_find_unused)
 
     teacher = None
     if use_kd:
-        ck = torch.load(a.teacher_ckpt, map_location='cpu')
+        ck = torch.load(a.teacher_ckpt, map_location='cpu', weights_only=False)
         teacher = smp.UnetPlusPlus(encoder_name=ck.get('encoder', 'resnet34'), encoder_weights=None,
                                    in_channels=3, classes=1)
         teacher.load_state_dict(ck['model'])
         teacher = teacher.to(device).eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
-        tm = evaluate(teacher, val_loader, device)
-        print(f'teacher on the student\'s validation split: IoU {tm["iou"]:.4f} Dice {tm["dice"]:.4f} '
-              f'FP(normal) {tm["fp_rate_normal"]:.3f}')
+        tm = evaluate(teacher, val_loader, device, world=world)
+        if main_proc:
+            print(f'teacher on the student\'s validation split: IoU {tm["iou"]:.4f} Dice {tm["dice"]:.4f} '
+                  f'FP(normal) {tm["fp_rate_normal"]:.3f}')
 
     opt = torch.optim.AdamW(student.parameters(), lr=a.lr, weight_decay=a.weight_decay)
     sched = warmup_cosine(opt, a.warmup, a.epochs)
     scaler = GradScaler(enabled=a.amp)
 
     log_path = os.path.join(out, 'log.csv')
-    with open(log_path, 'w', newline='') as f:
-        csv.writer(f).writerow(['epoch', 'lam', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
+    if main_proc:
+        with open(log_path, 'w', newline='') as f:
+            csv.writer(f).writerow(['epoch', 'lam', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
 
     best = -1.0
     for epoch in range(a.epochs):
         lam = lam_at(epoch, a)
+        if hasattr(train_loader.sampler, 'set_epoch'):
+            train_loader.sampler.set_epoch(epoch)
         student.train()
         t0, run, n = time.time(), 0.0, 0
         for x, y, _ in train_loader:
-            x, y = x.to(device), y.to(device)
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             with autocast(enabled=a.amp):
                 s_logits = student(x)
                 loss = seg_loss(s_logits, y)
@@ -135,17 +148,21 @@ def main():
             run += loss.item() * x.size(0)
             n += x.size(0)
         sched.step()
+        run, n = reduce_sum([run, n], device, world)
 
-        m = evaluate(student, val_loader, device)
-        print(f'epoch {epoch + 1}/{a.epochs} lam {lam:.2f} loss {run / n:.4f} | val IoU {m["iou"]:.4f} '
-              f'Dice {m["dice"]:.4f} pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f} | {time.time() - t0:.0f}s')
-        with open(log_path, 'a', newline='') as f:
-            csv.writer(f).writerow([epoch + 1, lam, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
-        if m['iou'] > best:
-            best = m['iou']
-            torch.save({'model': student.state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a)},
-                       os.path.join(out, 'student_best.pth'))
-    print(f'best student val IoU (per-image, lesion images): {best:.4f}')
+        m = evaluate(unwrap(student), val_loader, device, world=world)     # all processes take part
+        if main_proc:
+            print(f'epoch {epoch + 1}/{a.epochs} lam {lam:.2f} loss {run / n:.4f} | val IoU {m["iou"]:.4f} '
+                  f'Dice {m["dice"]:.4f} pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f} | {time.time() - t0:.0f}s', flush=True)
+            with open(log_path, 'a', newline='') as f:
+                csv.writer(f).writerow([epoch + 1, lam, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
+            if m['iou'] > best:
+                best = m['iou']
+                torch.save({'model': unwrap(student).state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a)},
+                           os.path.join(out, 'student_best.pth'))
+    if main_proc:
+        print(f'best student val IoU (per-image, lesion images): {best:.4f}')
+    dist_cleanup()
 
 
 if __name__ == '__main__':
