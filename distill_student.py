@@ -57,6 +57,7 @@ def parse():
     p.add_argument('--weight_decay', type=float, default=1e-4)
     p.add_argument('--warmup', type=int, default=5)
     p.add_argument('--clip', type=float, default=1.0)
+    p.add_argument('--log_every', type=int, default=20, help='print progress every N iterations (0 = off)')
     p.add_argument('--resume', default='', help="'' = fresh run | 'auto' = <output_dir>/<name>/last.pth if present | path to last.pth / student_best.pth / raw state_dict (e.g. train.py's model.pth)")
     p.add_argument('--resume_epoch', type=int, default=None, help='weights-only checkpoints: epochs already done; sets the position in the KD (lam) and LR schedules')
     p.add_argument('--no_find_unused', action='store_true', help='DDP: faster, but errors if some parameters get no gradient')
@@ -138,6 +139,12 @@ def main():
             if mode == 'weights-only':
                 print('NOTE: weights-only checkpoint -> optimizer state restarts; the LR and KD (lam) schedules continue from '
                       f'epoch {start_epoch} (use --resume_epoch N to set it).')
+    if ck is not None and mode == 'weights-only':
+        m0 = evaluate(unwrap(student), val_loader, device, world=world)     # all processes take part
+        if main_proc:
+            print(f'loaded student weights measured on the validation split: IoU {m0["iou"]:.4f} Dice {m0["dice"]:.4f} '
+                  f'FP(normal) {m0["fp_rate_normal"]:.3f} (checkpoint metadata said IoU {best:.4f}); using the measured IoU as "best so far"')
+        best = m0['iou']
     if main_proc and not (ck is not None and os.path.exists(log_path)):
         with open(log_path, 'w', newline='') as f:
             csv.writer(f).writerow(['epoch', 'lam', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
@@ -153,7 +160,7 @@ def main():
             train_loader.sampler.set_epoch(epoch)
         student.train()
         t0, run, n = time.time(), 0.0, 0
-        for x, y, _ in train_loader:
+        for it, (x, y, _) in enumerate(train_loader):
             x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
             with autocast(enabled=a.amp):
                 s_logits = student(x)
@@ -170,6 +177,9 @@ def main():
             scaler.update()
             run += loss.item() * x.size(0)
             n += x.size(0)
+            if main_proc and a.log_every and (it + 1) % a.log_every == 0:
+                print(f'  epoch {epoch + 1} iter {it + 1}/{len(train_loader)} loss {loss.item():.4f} | '
+                      f'{(time.time() - t0) / (it + 1):.1f} s/iter', flush=True)
         sched.step()
         run, n = reduce_sum([run, n], device, world)
 
