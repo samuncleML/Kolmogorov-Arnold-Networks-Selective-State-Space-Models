@@ -215,3 +215,66 @@ def warmup_cosine(optimizer, warmup, total, min_ratio=0.01):
         t = (epoch - warmup) / max(total - warmup, 1)
         return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * t))
     return torch.optim.lr_scheduler.LambdaLR(optimizer, f)
+
+
+# ----------------------------------------------------------------------------- checkpoints / resume
+def resolve_resume(arg, out_dir):
+    """'' -> None (fresh run); 'auto' -> <out_dir>/last.pth if it exists; otherwise a path that must exist."""
+    if not arg:
+        return None
+    if arg == 'auto':
+        p = os.path.join(out_dir, 'last.pth')
+        return p if os.path.isfile(p) else None
+    if not os.path.isfile(arg):
+        raise SystemExit(f'--resume: file not found: {arg}')
+    return arg
+
+
+def read_ckpt(path):
+    """Accepts our last.pth / *_best.pth dicts or a raw state_dict (e.g. the model.pth saved by train.py)."""
+    ck = torch.load(path, map_location='cpu', weights_only=False)
+    if not (isinstance(ck, dict) and 'model' in ck and isinstance(ck['model'], dict)):
+        ck = {'model': ck}
+    return ck
+
+
+def normalize_keys(state_dict):
+    """Drop a leading 'module.' (DataParallel / DDP) from every key."""
+    return {(k[7:] if k.startswith('module.') else k): v for k, v in state_dict.items()}
+
+
+def load_weights(model, ck):
+    """Load ck['model'] into model. Fails loudly on any key mismatch instead of silently loading part of it."""
+    res = model.load_state_dict(normalize_keys(ck['model']), strict=False)
+    if res.missing_keys or res.unexpected_keys:
+        raise SystemExit('Checkpoint does not match the model.\n'
+                         f'  missing keys   ({len(res.missing_keys)}): {res.missing_keys[:5]}\n'
+                         f'  unexpected keys({len(res.unexpected_keys)}): {res.unexpected_keys[:5]}\n'
+                         'Check the architecture arguments (base_channels, groups, d_state, no_kan, ...) or the encoder.')
+
+
+def restore_training_state(ck, opt, sched, scaler=None, resume_epoch=None):
+    """Returns (start_epoch, best_val_iou, mode). Full checkpoint (last.pth): optimizer, LR schedule and AMP scaler are
+    restored exactly. Weights-only checkpoint: optimizer is fresh (Adam moments restart) and the LR schedule is
+    advanced to start_epoch; start_epoch = --resume_epoch, else the checkpoint's own epoch, else 0."""
+    if 'optimizer' in ck:
+        opt.load_state_dict(ck['optimizer'])
+        if sched is not None and ck.get('scheduler'):
+            sched.load_state_dict(ck['scheduler'])
+        if scaler is not None and scaler.is_enabled() and ck.get('scaler'):
+            scaler.load_state_dict(ck['scaler'])
+        return int(ck['epoch']), float(ck.get('best', -1.0)), 'full'
+    start = int(resume_epoch if resume_epoch is not None else ck.get('epoch', 0))
+    for _ in range(start):                      # move the LR schedule to the right place (no optimizer step needed)
+        sched.step()
+    best = float((ck.get('val') or {}).get('iou', -1.0))
+    return start, best, 'weights-only'
+
+
+def save_last(path, model, opt, sched, scaler, epoch_done, best, args):
+    """Atomic save (write temp file, then rename) so an interrupted write cannot corrupt the checkpoint."""
+    tmp = path + '.tmp'
+    torch.save({'model': unwrap(model).state_dict(), 'optimizer': opt.state_dict(), 'scheduler': sched.state_dict(),
+                'scaler': scaler.state_dict() if scaler is not None else None,
+                'epoch': epoch_done, 'best': best, 'args': vars(args)}, tmp)
+    os.replace(tmp, path)

@@ -15,8 +15,9 @@ import torch
 import segmentation_models_pytorch as smp
 from torch.cuda.amp import GradScaler, autocast
 
-from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, reduce_sum, seed_all, seg_loss,
-                       unwrap, warmup_cosine, wrap_ddp)
+from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, load_weights, read_ckpt, reduce_sum,
+                       resolve_resume, restore_training_state, save_last, seed_all, seg_loss, unwrap, warmup_cosine,
+                       wrap_ddp)
 
 
 def parse():
@@ -39,6 +40,8 @@ def parse():
     p.add_argument('--skip_empty_masks', action='store_true', help='drop images whose mask is blank (normal cases)')
     p.add_argument('--num_workers', type=int, default=2, help='per GPU process')
     p.add_argument('--amp', action='store_true')
+    p.add_argument('--resume', default='', help="'' = fresh run | 'auto' = <output_dir>/<name>/last.pth if present | path to last.pth / *_best.pth / raw state_dict")
+    p.add_argument('--resume_epoch', type=int, default=None, help='weights-only checkpoints: epochs already done (sets the LR schedule position)')
     p.add_argument('--no_find_unused', action='store_true', help='DDP: faster, but errors if some parameters get no gradient')
     return p.parse_args()
 
@@ -56,18 +59,34 @@ def main():
                              in_channels=3, classes=1).to(device)
     if main_proc:
         print(f'teacher parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
+    resume_path = resolve_resume(args.resume, out)
+    ck = None
+    if resume_path:
+        ck = read_ckpt(resume_path)
+        load_weights(model, ck)                     # before DDP wrapping
+    elif args.resume == 'auto' and main_proc:
+        print('--resume auto: no last.pth found, starting fresh')
     model = wrap_ddp(model, local, world, find_unused=not args.no_find_unused)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = warmup_cosine(opt, args.warmup, args.epochs)
     scaler = GradScaler(enabled=args.amp)
 
-    best, log_path = -1.0, os.path.join(out, 'log.csv')
-    if main_proc:
+    best, start_epoch, log_path = -1.0, 0, os.path.join(out, 'log.csv')
+    if ck is not None:
+        start_epoch, best, mode = restore_training_state(ck, opt, sched, scaler, args.resume_epoch)
+        if main_proc:
+            print(f'resumed ({mode}) from {resume_path}: continuing at epoch {start_epoch + 1}/{args.epochs}, best val IoU so far {best:.4f}')
+    if main_proc and not (ck is not None and os.path.exists(log_path)):
         with open(log_path, 'w', newline='') as f:
             csv.writer(f).writerow(['epoch', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
+    if start_epoch >= args.epochs:
+        if main_proc:
+            print(f'nothing to do: checkpoint is already at epoch {start_epoch} >= --epochs {args.epochs}')
+        dist_cleanup()
+        return
 
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         if hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(epoch)
         model.train()
@@ -97,6 +116,7 @@ def main():
                 best = m['iou']
                 torch.save({'model': unwrap(model).state_dict(), 'encoder': args.encoder, 'val': m, 'epoch': epoch + 1},
                            os.path.join(out, 'teacher_best.pth'))
+            save_last(os.path.join(out, 'last.pth'), model, opt, sched, scaler, epoch + 1, best, args)
     if main_proc:
         print(f'best teacher val IoU (per-image, lesion images): {best:.4f}')
     dist_cleanup()

@@ -20,8 +20,9 @@ import segmentation_models_pytorch as smp
 from torch.cuda.amp import GradScaler, autocast
 
 from src import archs
-from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, kd_term, reduce_sum, seed_all,
-                       seg_loss, unwrap, warmup_cosine, wrap_ddp)
+from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, kd_term, load_weights, read_ckpt,
+                       reduce_sum, resolve_resume, restore_training_state, save_last, seed_all, seg_loss, unwrap,
+                       warmup_cosine, wrap_ddp)
 
 
 def str2bool(v):
@@ -56,6 +57,8 @@ def parse():
     p.add_argument('--weight_decay', type=float, default=1e-4)
     p.add_argument('--warmup', type=int, default=5)
     p.add_argument('--clip', type=float, default=1.0)
+    p.add_argument('--resume', default='', help="'' = fresh run | 'auto' = <output_dir>/<name>/last.pth if present | path to last.pth / student_best.pth / raw state_dict (e.g. train.py's model.pth)")
+    p.add_argument('--resume_epoch', type=int, default=None, help='weights-only checkpoints: epochs already done; sets the position in the KD (lam) and LR schedules')
     p.add_argument('--no_find_unused', action='store_true', help='DDP: faster, but errors if some parameters get no gradient')
     p.add_argument('--amp', action='store_true', help='fp16 autocast; try without it first (Mamba scan may be unstable)')
     # distillation
@@ -98,6 +101,13 @@ def main():
     ).to(device)
     if main_proc:
         print(f'student parameters: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M')
+    resume_path = resolve_resume(a.resume, out)
+    ck = None
+    if resume_path:
+        ck = read_ckpt(resume_path)
+        load_weights(student, ck)                   # before DDP wrapping
+    elif a.resume == 'auto' and main_proc:
+        print('--resume auto: no last.pth found, starting fresh')
     student = wrap_ddp(student, local, world, find_unused=not a.no_find_unused)
 
     teacher = None
@@ -119,12 +129,25 @@ def main():
     scaler = GradScaler(enabled=a.amp)
 
     log_path = os.path.join(out, 'log.csv')
-    if main_proc:
+    best, start_epoch = -1.0, 0
+    if ck is not None:
+        start_epoch, best, mode = restore_training_state(ck, opt, sched, scaler, a.resume_epoch)
+        if main_proc:
+            print(f'resumed ({mode}) from {resume_path}: continuing at epoch {start_epoch + 1}/{a.epochs}, '
+                  f'best val IoU so far {best:.4f}, lam now {lam_at(start_epoch, a):.2f}')
+            if mode == 'weights-only':
+                print('NOTE: weights-only checkpoint -> optimizer state restarts; the LR and KD (lam) schedules continue from '
+                      f'epoch {start_epoch} (use --resume_epoch N to set it).')
+    if main_proc and not (ck is not None and os.path.exists(log_path)):
         with open(log_path, 'w', newline='') as f:
             csv.writer(f).writerow(['epoch', 'lam', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
+    if start_epoch >= a.epochs:
+        if main_proc:
+            print(f'nothing to do: checkpoint is already at epoch {start_epoch} >= --epochs {a.epochs}')
+        dist_cleanup()
+        return
 
-    best = -1.0
-    for epoch in range(a.epochs):
+    for epoch in range(start_epoch, a.epochs):
         lam = lam_at(epoch, a)
         if hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(epoch)
@@ -160,6 +183,7 @@ def main():
                 best = m['iou']
                 torch.save({'model': unwrap(student).state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a)},
                            os.path.join(out, 'student_best.pth'))
+            save_last(os.path.join(out, 'last.pth'), student, opt, sched, scaler, epoch + 1, best, a)
     if main_proc:
         print(f'best student val IoU (per-image, lesion images): {best:.4f}')
     dist_cleanup()
