@@ -53,7 +53,7 @@ def parse():
     p.add_argument('--no_kan', action='store_true')
     # optimisation
     p.add_argument('--epochs', type=int, default=300)
-    p.add_argument('--lr', type=float, default=3e-4)
+    p.add_argument('--lr', type=float, default=3e-5)
     p.add_argument('--weight_decay', type=float, default=1e-4)
     p.add_argument('--warmup', type=int, default=5)
     p.add_argument('--clip', type=float, default=1.0)
