@@ -3,6 +3,7 @@
 Place this file (and train_teacher.py / distill_student.py) next to train.py inside KM_Unet/.
 It reuses src/dataset.py and src/archs.py and does NOT modify them.
 """
+import math
 import os
 import random
 from glob import glob
@@ -208,13 +209,48 @@ def evaluate(model, loader, device, thr=0.5, min_fp_pixels=1, world=1):
 
 
 def warmup_cosine(optimizer, warmup, total, min_ratio=0.01):
-    import math
     def f(epoch):
         if epoch < warmup:
             return (epoch + 1) / max(warmup, 1)
         t = (epoch - warmup) / max(total - warmup, 1)
         return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * t))
     return torch.optim.lr_scheduler.LambdaLR(optimizer, f)
+
+
+def tail_lambda(start, total, min_ratio=0.01):
+    """LR factor that is 1.0 at epoch `start` and decays (cosine) to min_ratio at epoch `total`."""
+    def f(epoch):
+        t = min(max((epoch - start) / max(total - start, 1), 0.0), 1.0)
+        return min_ratio + (1 - min_ratio) * 0.5 * (1 + math.cos(math.pi * t))
+    return f
+
+
+def apply_lr_plan(opt, sched, plan, total, reset_lr):
+    """Re-base the LR schedule of a resumed run. Two kinds of plan:
+      mode 'global': a cosine curve that is treated as if the run had STARTED at epoch 1 with peak plan['lr']
+                     (plan['warmup'] warm-up epochs, then cosine to plan['end'] at epoch `total`). On resume the LR is the
+                     value of that curve at the resumed epoch.
+      otherwise ('tail'): LR = plan['lr'] at epoch plan['start'], cosine-decaying to plan['end'] at epoch `total`.
+    plan['end'] defaults to 1% of plan['lr']. reset_lr=True sets the optimizer's LR now (new plan); False keeps the LR
+    restored from a checkpoint."""
+    mn = plan.get('end', plan['lr'] * 0.01) / plan['lr']
+    if plan.get('mode') == 'global':
+        w = plan.get('warmup', 0)
+
+        def f(epoch):
+            if epoch < w:
+                return (epoch + 1) / max(w, 1)
+            t = min(max((epoch - w) / max(total - w, 1), 0.0), 1.0)
+            return mn + (1 - mn) * 0.5 * (1 + math.cos(math.pi * t))
+    else:
+        f = tail_lambda(plan['start'], total, mn)
+    n = len(opt.param_groups)
+    sched.base_lrs = [plan['lr']] * n
+    sched.lr_lambdas = [f] * n
+    for g in opt.param_groups:
+        g['initial_lr'] = plan['lr']
+        if reset_lr:
+            g['lr'] = plan['lr'] * f(sched.last_epoch)
 
 
 # ----------------------------------------------------------------------------- checkpoints / resume
@@ -271,10 +307,10 @@ def restore_training_state(ck, opt, sched, scaler=None, resume_epoch=None):
     return start, best, 'weights-only'
 
 
-def save_last(path, model, opt, sched, scaler, epoch_done, best, args):
+def save_last(path, model, opt, sched, scaler, epoch_done, best, args, lr_plan=None):
     """Atomic save (write temp file, then rename) so an interrupted write cannot corrupt the checkpoint."""
     tmp = path + '.tmp'
     torch.save({'model': unwrap(model).state_dict(), 'optimizer': opt.state_dict(), 'scheduler': sched.state_dict(),
                 'scaler': scaler.state_dict() if scaler is not None else None,
-                'epoch': epoch_done, 'best': best, 'args': vars(args)}, tmp)
+                'epoch': epoch_done, 'best': best, 'args': vars(args), 'lr_plan': lr_plan}, tmp)
     os.replace(tmp, path)

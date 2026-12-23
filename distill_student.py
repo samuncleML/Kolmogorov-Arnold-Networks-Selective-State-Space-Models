@@ -22,7 +22,7 @@ from torch.cuda.amp import GradScaler, autocast
 from src import archs
 from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, kd_term, load_weights, read_ckpt,
                        reduce_sum, resolve_resume, restore_training_state, save_last, seed_all, seg_loss, unwrap,
-                       warmup_cosine, wrap_ddp)
+                       warmup_cosine, wrap_ddp, apply_lr_plan)
 
 
 def str2bool(v):
@@ -56,7 +56,15 @@ def parse():
     p.add_argument('--lr', type=float, default=3e-5)
     p.add_argument('--weight_decay', type=float, default=1e-4)
     p.add_argument('--warmup', type=int, default=5)
+    p.add_argument('--lr_global', type=float, default=None,
+                   help='when RESUMING: treat the run as if it had started at epoch 1 with this PEAK LR (use --warmup 0 for no warm-up) '
+                        'and annealed by cosine over --epochs; the resumed epoch gets the value of that curve (see --lr_end)')
+    p.add_argument('--lr_end', type=float, default=None, help='with --lr_now: LR at the last epoch (default: 1%% of --lr_now)')
+    p.add_argument('--lr_now', type=float, default=None,
+                   help='when RESUMING: use this LR at the first resumed epoch and cosine-decay it to 1%% by the last epoch '
+                        '(replaces the original schedule; the plan is saved in last.pth and kept on later resumes)')
     p.add_argument('--clip', type=float, default=1.0)
+    p.add_argument('--run_epochs', type=int, default=0, help='stop cleanly after this many epochs in THIS run (0 = run to --epochs); resume later with --resume auto')
     p.add_argument('--log_every', type=int, default=20, help='print progress every N iterations (0 = off)')
     p.add_argument('--resume', default='', help="'' = fresh run | 'auto' = <output_dir>/<name>/last.pth if present | path to last.pth / student_best.pth / raw state_dict (e.g. train.py's model.pth)")
     p.add_argument('--resume_epoch', type=int, default=None, help='weights-only checkpoints: epochs already done; sets the position in the KD (lam) and LR schedules')
@@ -145,6 +153,31 @@ def main():
             print(f'loaded student weights measured on the validation split: IoU {m0["iou"]:.4f} Dice {m0["dice"]:.4f} '
                   f'FP(normal) {m0["fp_rate_normal"]:.3f} (checkpoint metadata said IoU {best:.4f}); using the measured IoU as "best so far"')
         best = m0['iou']
+    lr_plan = None
+    if ck is not None:
+        reset = False
+        if a.lr_global is not None and a.lr_now is not None:
+            raise SystemExit('use either --lr_global or --lr_now, not both')
+        if a.lr_global is not None:
+            lr_plan, reset = {'mode': 'global', 'lr': a.lr_global, 'warmup': a.warmup,
+                              'end': a.lr_end if a.lr_end is not None else a.lr_global * 0.01}, True
+        elif a.lr_now is not None:
+            lr_plan, reset = {'lr': a.lr_now, 'start': start_epoch,
+                              'end': a.lr_end if a.lr_end is not None else a.lr_now * 0.01}, True
+        elif ck.get('lr_plan'):
+            lr_plan = ck['lr_plan']
+        if lr_plan:
+            apply_lr_plan(opt, sched, lr_plan, a.epochs, reset_lr=reset)
+            if main_proc:
+                end = lr_plan.get('end', lr_plan['lr'] * 0.01)
+                if lr_plan.get('mode') == 'global':
+                    print(f'LR plan (global): cosine from {lr_plan["lr"]:.2e} at epoch 1 (warm-up {lr_plan.get("warmup", 0)} epochs) '
+                          f'to {end:.2e} at epoch {a.epochs}; LR for epoch {start_epoch + 1} = {opt.param_groups[0]["lr"]:.2e}')
+                else:
+                    print(f'LR plan: {lr_plan["lr"]:.2e} at epoch {lr_plan["start"]}, cosine-decaying to {end:.2e} '
+                          f'at epoch {a.epochs}; LR now {opt.param_groups[0]["lr"]:.2e}')
+    elif (a.lr_now is not None or a.lr_global is not None) and main_proc:
+        print('NOTE: --lr_now / --lr_global only apply when resuming; ignored for a fresh run (use --lr there).')
     if main_proc and not (ck is not None and os.path.exists(log_path)):
         with open(log_path, 'w', newline='') as f:
             csv.writer(f).writerow(['epoch', 'lam', 'train_loss', 'val_iou', 'val_dice', 'val_iou_pooled', 'val_fp_rate_normal'])
@@ -154,7 +187,10 @@ def main():
         dist_cleanup()
         return
 
-    for epoch in range(start_epoch, a.epochs):
+    end_epoch = min(a.epochs, start_epoch + a.run_epochs) if a.run_epochs > 0 else a.epochs
+    if main_proc:
+        print(f'this run: epochs {start_epoch + 1} to {end_epoch} of {a.epochs}')
+    for epoch in range(start_epoch, end_epoch):
         lam = lam_at(epoch, a)
         if hasattr(train_loader.sampler, 'set_epoch'):
             train_loader.sampler.set_epoch(epoch)
@@ -193,9 +229,11 @@ def main():
                 best = m['iou']
                 torch.save({'model': unwrap(student).state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a)},
                            os.path.join(out, 'student_best.pth'))
-            save_last(os.path.join(out, 'last.pth'), student, opt, sched, scaler, epoch + 1, best, a)
+            save_last(os.path.join(out, 'last.pth'), student, opt, sched, scaler, epoch + 1, best, a, lr_plan)
     if main_proc:
         print(f'best student val IoU (per-image, lesion images): {best:.4f}')
+        if end_epoch < a.epochs:
+            print(f'stopped after epoch {end_epoch} of {a.epochs}: run again with --resume auto to continue.')
     dist_cleanup()
 
 
