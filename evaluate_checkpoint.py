@@ -4,6 +4,9 @@
         --dataset merged --data_dir data --out outputs/eval_teacher
     python evaluate_checkpoint.py --kind student --ckpt outputs/student_kd/student_best.pth \
         --dataset merged --data_dir data --out outputs/eval_student_kd
+    # external test set prepared with scripts/prepare_external.py (every image is evaluated):
+    python evaluate_checkpoint.py --kind student --ckpt outputs/student_kd/student_best.pth \
+        --dataset busuclm --data_dir data --split all --out outputs/eval_uclm_student
 
 Writes <out>/summary.csv (overall, per source, per class), <out>/per_image.csv and <out>/overlays.png
 (worst lesion images, normal images with false positives, a few random ones).
@@ -31,7 +34,8 @@ def parse():
     p.add_argument('--dataset', default='busi_busbra')
     p.add_argument('--data_dir', default='data')
     p.add_argument('--out', required=True)
-    p.add_argument('--split', default='val', choices=['val', 'train'])
+    p.add_argument('--split', default='val', choices=['val', 'train', 'all'],
+                   help="'all' = every image listed in <data_dir>/<dataset>/splits.csv (or every image in images/): use it for an external test set")
     p.add_argument('--input_size', type=int, default=256)
     p.add_argument('--batch_size', type=int, default=8)
     p.add_argument('--dataseed', type=int, default=2981)
@@ -70,7 +74,14 @@ def main():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     os.makedirs(a.out, exist_ok=True)
     img_dir, mask_dir, train_ids, val_ids = get_splits(a.data_dir, a.dataset, a.dataseed)
-    ids = val_ids if a.split == 'val' else train_ids
+    if a.split == 'all':
+        csv_path = os.path.join(a.data_dir, a.dataset, 'splits.csv')
+        if os.path.isfile(csv_path):
+            ids = sorted(pd.read_csv(csv_path)['id'].astype(str))
+        else:
+            ids = sorted(os.path.splitext(f)[0] for f in os.listdir(img_dir) if f.lower().endswith('.png'))
+    else:
+        ids = val_ids if a.split == 'val' else train_ids
     _, val_t = build_transforms(a.input_size, 'repo')
     ds = Dataset(ids, img_dir, mask_dir, '.png', '.png', 1, transform=val_t,
                  skip_missing_masks=True, skip_empty_masks=a.skip_empty_masks)
