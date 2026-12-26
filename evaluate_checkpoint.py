@@ -20,11 +20,10 @@ import torch
 from torch.utils.data import DataLoader
 
 from eval_utils import pick_indices, save_overlays, summarize
-from kd_common import build_transforms, get_splits
+from kd_common import IMAGENET_NORM, build_teacher, build_transforms, get_splits
 from src import archs
 from src.dataset import Dataset
 
-MEAN, STD = np.array([0.485, 0.456, 0.406]), np.array([0.229, 0.224, 0.225])
 
 
 def parse():
@@ -49,8 +48,7 @@ def parse():
 def load_model(kind, path, device):
     ck = torch.load(path, map_location='cpu', weights_only=False)
     if kind == 'teacher':
-        import segmentation_models_pytorch as smp
-        m = smp.UnetPlusPlus(encoder_name=ck.get('encoder', 'resnet34'), encoder_weights=None, in_channels=3, classes=1)
+        m = build_teacher(ck.get('arch', 'UnetPlusPlus'), ck.get('encoder', 'resnet34'), None)
     else:
         a = ck.get('args', {})
         m = archs.__dict__[a.get('arch', 'KMPUNet')](
@@ -58,8 +56,9 @@ def load_model(kind, path, device):
             base_channels=a.get('base_channels', 8), groups=a.get('groups', 4), d_state=a.get('d_state', 16),
             embed_dims=[128, 160, 256], no_kan=a.get('no_kan', False))
     m.load_state_dict(ck['model'])
-    print(f'loaded {kind} checkpoint (epoch {ck.get("epoch")}); stored val metrics: {ck.get("val")}')
-    return m.to(device).eval()
+    norm = ck.get('norm') or IMAGENET_NORM          # checkpoints from before this option used the ImageNet defaults
+    print(f'loaded {kind} checkpoint (epoch {ck.get("epoch")}); stored val metrics: {ck.get("val")}; input norm {norm}')
+    return m.to(device).eval(), norm
 
 
 @torch.no_grad()
@@ -82,11 +81,11 @@ def main():
             ids = sorted(os.path.splitext(f)[0] for f in os.listdir(img_dir) if f.lower().endswith('.png'))
     else:
         ids = val_ids if a.split == 'val' else train_ids
-    _, val_t = build_transforms(a.input_size, 'repo')
+    model, norm = load_model(a.kind, a.ckpt, device)       # the checkpoint knows which mean/std it was trained with
+    _, val_t = build_transforms(a.input_size, 'repo', norm)
     ds = Dataset(ids, img_dir, mask_dir, '.png', '.png', 1, transform=val_t,
                  skip_missing_masks=True, skip_empty_masks=a.skip_empty_masks)
     loader = DataLoader(ds, batch_size=a.batch_size, shuffle=False, num_workers=a.num_workers)
-    model = load_model(a.kind, a.ckpt, device)
 
     rows = []
     k = 0
@@ -121,7 +120,7 @@ def main():
     for i in pick_indices(df, a.n_vis):
         x, y, _ = ds[i]
         p = predict(model, x.unsqueeze(0).to(device))[0, 0].cpu().numpy() > a.thr
-        img = np.clip((x.permute(1, 2, 0).numpy() * STD + MEAN) * 255, 0, 255).astype(np.uint8)
+        img = np.clip((x.permute(1, 2, 0).numpy() * np.array(norm['std']) + np.array(norm['mean'])) * 255, 0, 255).astype(np.uint8)
         items.append({'title': f'{df.id[i]}  IoU {df.iou[i]:.2f}', 'img': img, 'gt': y[0].numpy() > 0.5, 'pred': p})
     if items:
         save_overlays(items, os.path.join(a.out, 'overlays.png'))

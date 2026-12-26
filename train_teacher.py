@@ -12,10 +12,9 @@ import os
 import time
 
 import torch
-import segmentation_models_pytorch as smp
 from torch.cuda.amp import GradScaler, autocast
 
-from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, load_weights, read_ckpt, reduce_sum,
+from kd_common import (build_loaders, build_teacher, load_norm, dist_cleanup, dist_setup, evaluate, load_weights, read_ckpt, reduce_sum,
                        resolve_resume, restore_training_state, save_last, seed_all, seg_loss, unwrap, warmup_cosine,
                        wrap_ddp)
 
@@ -26,7 +25,9 @@ def parse():
     p.add_argument('--data_dir', default='data')
     p.add_argument('--output_dir', default='outputs')
     p.add_argument('--name', default='teacher_unetpp_resnet34')
-    p.add_argument('--encoder', default='resnet34')
+    p.add_argument('--arch', default='UnetPlusPlus', help='smp architecture: Unet, UnetPlusPlus, MAnet, FPN, DeepLabV3Plus, UPerNet, ...')
+    p.add_argument('--encoder', default='resnet34', help='e.g. resnet34, resnet50, efficientnet-b4, tu-convnext_small')
+    p.add_argument('--norm', default='imagenet', choices=['imagenet', 'dataset'], help="input mean/std: ImageNet defaults or the training-set statistics (norm_stats.json)")
     p.add_argument('--encoder_weights', default='imagenet')
     p.add_argument('--epochs', type=int, default=100)
     p.add_argument('--batch_size', type=int, default=8, help='per GPU')
@@ -56,10 +57,10 @@ def main():
     os.makedirs(out, exist_ok=True)
 
     train_loader, val_loader = build_loaders(args, rank=rank, world=world)
-    model = smp.UnetPlusPlus(encoder_name=args.encoder, encoder_weights=args.encoder_weights,
-                             in_channels=3, classes=1).to(device)
+    norm = load_norm(args)
+    model = build_teacher(args.arch, args.encoder, args.encoder_weights).to(device)
     if main_proc:
-        print(f'teacher parameters: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M')
+        print(f'teacher {args.arch} / {args.encoder}: {sum(p.numel() for p in model.parameters()) / 1e6:.1f}M parameters | input norm: {args.norm} {norm}')
     resume_path = resolve_resume(args.resume, out)
     ck = None
     if resume_path:
@@ -124,9 +125,10 @@ def main():
                 csv.writer(f).writerow([epoch + 1, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
             if m['iou'] > best:
                 best = m['iou']
-                torch.save({'model': unwrap(model).state_dict(), 'encoder': args.encoder, 'val': m, 'epoch': epoch + 1},
+                torch.save({'model': unwrap(model).state_dict(), 'arch': args.arch, 'encoder': args.encoder, 'norm': norm,
+                            'val': m, 'epoch': epoch + 1},
                            os.path.join(out, 'teacher_best.pth'))
-            save_last(os.path.join(out, 'last.pth'), model, opt, sched, scaler, epoch + 1, best, args)
+            save_last(os.path.join(out, 'last.pth'), model, opt, sched, scaler, epoch + 1, best, args, norm=norm)
     if main_proc:
         print(f'best teacher val IoU (per-image, lesion images): {best:.4f}')
     dist_cleanup()

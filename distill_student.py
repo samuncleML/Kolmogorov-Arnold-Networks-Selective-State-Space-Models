@@ -16,11 +16,10 @@ import os
 import time
 
 import torch
-import segmentation_models_pytorch as smp
 from torch.cuda.amp import GradScaler, autocast
 
 from src import archs
-from kd_common import (build_loaders, dist_cleanup, dist_setup, evaluate, kd_term, load_weights, read_ckpt,
+from kd_common import (Renorm, build_loaders, build_teacher, load_norm, same_norm, dist_cleanup, dist_setup, evaluate, kd_term, load_weights, read_ckpt,
                        reduce_sum, resolve_resume, restore_training_state, save_last, seed_all, seg_loss, unwrap,
                        warmup_cosine, wrap_ddp, apply_lr_plan)
 
@@ -45,6 +44,7 @@ def parse():
     p.add_argument('--num_workers', type=int, default=2, help='per GPU process')
     # student (same arguments train.py passes)
     p.add_argument('--arch', default='KMPUNet')
+    p.add_argument('--norm', default='imagenet', choices=['imagenet', 'dataset'], help='input mean/std for the student: ImageNet defaults or the training-set statistics (norm_stats.json). The teacher keeps the normalisation it was trained with.')
     p.add_argument('--base_channels', type=int, default=8)
     p.add_argument('--groups', type=int, default=4)
     p.add_argument('--d_state', type=int, default=16)
@@ -53,7 +53,7 @@ def parse():
     p.add_argument('--no_kan', action='store_true')
     # optimisation
     p.add_argument('--epochs', type=int, default=300)
-    p.add_argument('--lr', type=float, default=3e-5)
+    p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--weight_decay', type=float, default=1e-4)
     p.add_argument('--warmup', type=int, default=5)
     p.add_argument('--lr_global', type=float, default=None,
@@ -102,6 +102,7 @@ def main():
     os.makedirs(out, exist_ok=True)
 
     train_loader, val_loader = build_loaders(a, rank=rank, world=world)
+    norm = load_norm(a)
 
     student = archs.__dict__[a.arch](
         a.num_classes, a.input_channels, False,           # deep_supervision must be False here
@@ -109,7 +110,7 @@ def main():
         embed_dims=[128, 160, 256], no_kan=a.no_kan,
     ).to(device)
     if main_proc:
-        print(f'student parameters: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M')
+        print(f'student parameters: {sum(p.numel() for p in student.parameters()) / 1e6:.2f}M | input norm: {a.norm} {norm}')
     resume_path = resolve_resume(a.resume, out)
     ck = None
     if resume_path:
@@ -122,9 +123,13 @@ def main():
     teacher = None
     if use_kd:
         ck = torch.load(a.teacher_ckpt, map_location='cpu', weights_only=False)
-        teacher = smp.UnetPlusPlus(encoder_name=ck.get('encoder', 'resnet34'), encoder_weights=None,
-                                   in_channels=3, classes=1)
+        teacher = build_teacher(ck.get('arch', 'UnetPlusPlus'), ck.get('encoder', 'resnet34'), None)
         teacher.load_state_dict(ck['model'])
+        t_norm = ck.get('norm') or load_norm(argparse.Namespace(norm='imagenet'))     # old checkpoints used the ImageNet defaults
+        if not same_norm(norm, t_norm):
+            if main_proc:
+                print(f'teacher was trained with input norm {t_norm}; the student uses {norm}: the teacher input is converted automatically')
+            teacher = Renorm(teacher, norm, t_norm)
         teacher = teacher.to(device).eval()
         for p in teacher.parameters():
             p.requires_grad_(False)
@@ -227,9 +232,9 @@ def main():
                 csv.writer(f).writerow([epoch + 1, lam, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
             if m['iou'] > best:
                 best = m['iou']
-                torch.save({'model': unwrap(student).state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a)},
+                torch.save({'model': unwrap(student).state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a), 'norm': norm},
                            os.path.join(out, 'student_best.pth'))
-            save_last(os.path.join(out, 'last.pth'), student, opt, sched, scaler, epoch + 1, best, a, lr_plan)
+            save_last(os.path.join(out, 'last.pth'), student, opt, sched, scaler, epoch + 1, best, a, lr_plan, norm)
     if main_proc:
         print(f'best student val IoU (per-image, lesion images): {best:.4f}')
         if end_epoch < a.epochs:

@@ -3,6 +3,7 @@
 Place this file (and train_teacher.py / distill_student.py) next to train.py inside KM_Unet/.
 It reuses src/dataset.py and src/archs.py and does NOT modify them.
 """
+import json
 import math
 import os
 import random
@@ -74,6 +75,51 @@ def reduce_sum(vals, device, world):
     return t.tolist()
 
 
+# ----------------------------------------------------------------------------- normalisation / teacher helpers
+IMAGENET_NORM = {'mean': [0.485, 0.456, 0.406], 'std': [0.229, 0.224, 0.225]}     # = albumentations' Normalize() default
+
+
+def load_norm(args):
+    """Input normalisation: 'imagenet' (default, what Normalize() used so far) or 'dataset' = the per-channel mean/std
+    of the training images, from <data_dir>/<dataset>/norm_stats.json (scripts/compute_norm_stats.py)."""
+    if getattr(args, 'norm', 'imagenet') == 'dataset':
+        p = os.path.join(args.data_dir, args.dataset, 'norm_stats.json')
+        if not os.path.isfile(p):
+            raise SystemExit(f'--norm dataset: {p} not found. Run: python scripts/compute_norm_stats.py --data_dir {args.data_dir} --dataset {args.dataset}')
+        d = json.load(open(p))
+        return {'mean': list(d['mean']), 'std': list(d['std'])}
+    return {'mean': list(IMAGENET_NORM['mean']), 'std': list(IMAGENET_NORM['std'])}
+
+
+def same_norm(a, b):
+    return all(abs(x - y) < 1e-6 for k in ('mean', 'std') for x, y in zip(a[k], b[k]))
+
+
+class Renorm(torch.nn.Module):
+    """Wraps a model that expects inputs normalised with `t_norm` so it can be fed inputs normalised with `s_norm`
+    (x_t = (x_s * std_s + mean_s - mean_t) / std_t)."""
+    def __init__(self, model, s_norm, t_norm):
+        super().__init__()
+        self.model = model
+        s_m, s_s = torch.tensor(s_norm['mean']).view(1, 3, 1, 1), torch.tensor(s_norm['std']).view(1, 3, 1, 1)
+        t_m, t_s = torch.tensor(t_norm['mean']).view(1, 3, 1, 1), torch.tensor(t_norm['std']).view(1, 3, 1, 1)
+        self.register_buffer('scale', s_s / t_s)
+        self.register_buffer('shift', (s_m - t_m) / t_s)
+
+    def forward(self, x):
+        return self.model(x * self.scale + self.shift)
+
+
+def build_teacher(arch='UnetPlusPlus', encoder='resnet34', weights='imagenet'):
+    """Any segmentation_models_pytorch architecture (Unet, UnetPlusPlus, MAnet, FPN, DeepLabV3Plus, UPerNet, ...)
+    with any encoder it supports (resnet34, resnet50, efficientnet-b4, tu-convnext_small, ...)."""
+    import segmentation_models_pytorch as smp
+    cls = getattr(smp, arch, None)
+    if cls is None:
+        raise SystemExit(f'segmentation_models_pytorch has no architecture called {arch}')
+    return cls(encoder_name=encoder, encoder_weights=weights, in_channels=3, classes=1)
+
+
 # ----------------------------------------------------------------------------- data
 def get_splits(data_dir, dataset, dataseed, img_ext='.png'):
     """Same split as train.py: sorted ids, 80/20, random_state=dataseed.
@@ -94,7 +140,8 @@ def get_splits(data_dir, dataset, dataseed, img_ext='.png'):
     return img_dir, mask_dir, train_ids, val_ids
 
 
-def build_transforms(size, aug='repo'):
+def build_transforms(size, aug='repo', norm=None):
+    norm = norm or IMAGENET_NORM
     if aug == 'repo':          # identical to train.py
         train_tf = [A.RandomRotate90(), A.HorizontalFlip()]
     elif aug == 'ultrasound':  # milder geometry, plus intensity changes (probe is always at the top)
@@ -105,8 +152,9 @@ def build_transforms(size, aug='repo'):
         ]
     else:
         raise ValueError(aug)
-    train_t = A.Compose(train_tf + [A.Resize(size, size), A.Normalize()])
-    val_t = A.Compose([A.Resize(size, size), A.Normalize()])
+    nm = A.Normalize(mean=norm['mean'], std=norm['std'])
+    train_t = A.Compose(train_tf + [A.Resize(size, size), nm])
+    val_t = A.Compose([A.Resize(size, size), A.Normalize(mean=norm['mean'], std=norm['std'])])
     return train_t, val_t
 
 
@@ -114,7 +162,7 @@ def build_loaders(args, img_ext='.png', mask_ext='.png', rank=0, world=1):
     """--batch_size is PER GPU. With world > 1 the train set is split across processes with a DistributedSampler
     (call train_loader.sampler.set_epoch(epoch) every epoch) and the validation set is sharded by index."""
     img_dir, mask_dir, train_ids, val_ids = get_splits(args.data_dir, args.dataset, args.dataseed, img_ext)
-    train_t, val_t = build_transforms(args.input_size, args.aug)
+    train_t, val_t = build_transforms(args.input_size, args.aug, load_norm(args))
     skip_empty = getattr(args, 'skip_empty_masks', False)
     mk = lambda ids, tf: Dataset(ids, img_dir, mask_dir, img_ext, mask_ext, 1, transform=tf,
                                  skip_missing_masks=True, skip_empty_masks=skip_empty)
@@ -307,10 +355,10 @@ def restore_training_state(ck, opt, sched, scaler=None, resume_epoch=None):
     return start, best, 'weights-only'
 
 
-def save_last(path, model, opt, sched, scaler, epoch_done, best, args, lr_plan=None):
+def save_last(path, model, opt, sched, scaler, epoch_done, best, args, lr_plan=None, norm=None):
     """Atomic save (write temp file, then rename) so an interrupted write cannot corrupt the checkpoint."""
     tmp = path + '.tmp'
     torch.save({'model': unwrap(model).state_dict(), 'optimizer': opt.state_dict(), 'scheduler': sched.state_dict(),
                 'scaler': scaler.state_dict() if scaler is not None else None,
-                'epoch': epoch_done, 'best': best, 'args': vars(args), 'lr_plan': lr_plan}, tmp)
+                'epoch': epoch_done, 'best': best, 'args': vars(args), 'lr_plan': lr_plan, 'norm': norm}, tmp)
     os.replace(tmp, path)
