@@ -224,10 +224,19 @@ def main():
         sched.step()
         run, n = reduce_sum([run, n], device, world)
 
-        m = evaluate(unwrap(student), val_loader, device, world=world)     # all processes take part
+        m = evaluate(unwrap(student), val_loader, device, world=world, teacher=teacher)     # all processes take part
         if main_proc:
+            agree_txt = f' agree-with-teacher {m["agree_iou"]:.3f}' if teacher is not None else ''
             print(f'epoch {epoch + 1}/{a.epochs} lam {lam:.2f} loss {run / n:.4f} | val IoU {m["iou"]:.4f} '
-                  f'Dice {m["dice"]:.4f} pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f} | {time.time() - t0:.0f}s', flush=True)
+                  f'Dice {m["dice"]:.4f} pooled {m["iou_pooled"]:.4f} FP(normal) {m["fp_rate_normal"]:.3f}{agree_txt} | {time.time() - t0:.0f}s', flush=True)
+            if teacher is not None:
+                agree_path = os.path.join(out, 'agree.csv')
+                new_file = not os.path.exists(agree_path)
+                with open(agree_path, 'a', newline='') as f:
+                    w = csv.writer(f)
+                    if new_file:
+                        w.writerow(['epoch', 'lam', 'agree_iou_with_teacher', 'val_iou'])
+                    w.writerow([epoch + 1, lam, m['agree_iou'], m['iou']])
             with open(log_path, 'a', newline='') as f:
                 csv.writer(f).writerow([epoch + 1, lam, run / n, m['iou'], m['dice'], m['iou_pooled'], m['fp_rate_normal']])
             if m['iou'] > best:

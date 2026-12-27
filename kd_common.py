@@ -205,10 +205,11 @@ def kd_term(s_logits, t_logits, T=3.0):
 
 # ----------------------------------------------------------------------------- metrics
 @torch.no_grad()
-def eval_stats(model, loader, device, thr=0.5, min_fp_pixels=1):
-    """Raw per-shard statistics (so they can be combined across GPUs)."""
+def eval_stats(model, loader, device, thr=0.5, min_fp_pixels=1, teacher=None):
+    """Raw per-shard statistics (so they can be combined across GPUs). With a teacher, also the per-image IoU between
+    the model's predicted mask and the teacher's (1.0 when both predict nothing) = how faithfully it imitates it."""
     model.eval()
-    ious, dices = [], []
+    ious, dices, agree = [], [], []
     tot_i = tot_u = 0.0
     n_normal = n_normal_fp = 0
     for x, y, _ in loader:
@@ -221,18 +222,27 @@ def eval_stats(model, loader, device, thr=0.5, min_fp_pixels=1):
         ps, ts = pred.sum((1, 2, 3)), y.sum((1, 2, 3))
         union = ps + ts - inter
         has = ts > 0
+        if teacher is not None:
+            t_out = teacher(x)
+            if isinstance(t_out, (list, tuple)):
+                t_out = t_out[-1]
+            t_pred = (torch.sigmoid(t_out) > thr).float()
+            t_inter = (pred * t_pred).sum((1, 2, 3))
+            t_union = ps + t_pred.sum((1, 2, 3)) - t_inter
+            agree += torch.where(t_union > 0, t_inter / t_union.clamp(min=1.0), torch.ones_like(t_union)).tolist()
         ious += ((inter + 1e-7) / (union + 1e-7))[has].tolist()
         dices += ((2 * inter + 1e-7) / (ps + ts + 1e-7))[has].tolist()
         tot_i += inter.sum().item()
         tot_u += union.sum().item()
         n_normal += (~has).sum().item()
         n_normal_fp += ((~has) & (ps >= min_fp_pixels)).sum().item()
-    return {'ious': ious, 'dices': dices, 'tot_i': tot_i, 'tot_u': tot_u, 'n_normal': n_normal, 'n_fp': n_normal_fp}
+    return {'ious': ious, 'dices': dices, 'agree': agree, 'tot_i': tot_i, 'tot_u': tot_u, 'n_normal': n_normal, 'n_fp': n_normal_fp}
 
 
 def reduce_stats(stats_list):
     ious = [v for s in stats_list for v in s['ious']]
     dices = [v for s in stats_list for v in s['dices']]
+    agree = [v for s in stats_list for v in s.get('agree', [])]
     tot_i, tot_u = sum(s['tot_i'] for s in stats_list), sum(s['tot_u'] for s in stats_list)
     n_normal, n_fp = sum(s['n_normal'] for s in stats_list), sum(s['n_fp'] for s in stats_list)
     return {
@@ -240,15 +250,16 @@ def reduce_stats(stats_list):
         'dice': float(np.mean(dices)) if dices else 0.0,
         'iou_pooled': tot_i / max(tot_u, 1.0),                   # dataset-level (closer to train.py's metric)
         'fp_rate_normal': (n_fp / n_normal) if n_normal else float('nan'),
+        'agree_iou': float(np.mean(agree)) if agree else float('nan'),   # mean IoU with the teacher's masks (all images)
         'n_lesion': len(ious),
         'n_normal': n_normal,
     }
 
 
-def evaluate(model, loader, device, thr=0.5, min_fp_pixels=1, world=1):
+def evaluate(model, loader, device, thr=0.5, min_fp_pixels=1, world=1, teacher=None):
     """Evaluate on this process's shard and combine over all GPUs (every process must call it).
     Pass the UNWRAPPED model (unwrap(model)) so no DDP collectives run in the forward pass."""
-    st = eval_stats(model, loader, device, thr, min_fp_pixels)
+    st = eval_stats(model, loader, device, thr, min_fp_pixels, teacher)
     if world > 1:
         gathered = [None] * world
         dist.all_gather_object(gathered, st)
