@@ -122,10 +122,10 @@ def main():
 
     teacher = None
     if use_kd:
-        ck = torch.load(a.teacher_ckpt, map_location='cpu', weights_only=False)
-        teacher = build_teacher(ck.get('arch', 'UnetPlusPlus'), ck.get('encoder', 'resnet34'), None)
-        teacher.load_state_dict(ck['model'])
-        t_norm = ck.get('norm') or load_norm(argparse.Namespace(norm='imagenet'))     # old checkpoints used the ImageNet defaults
+        t_ck = torch.load(a.teacher_ckpt, map_location='cpu', weights_only=False)      # NOT `ck`: that name holds the student's resume checkpoint
+        teacher = build_teacher(t_ck.get('arch', 'UnetPlusPlus'), t_ck.get('encoder', 'resnet34'), None)
+        teacher.load_state_dict(t_ck['model'])
+        t_norm = t_ck.get('norm') or load_norm(argparse.Namespace(norm='imagenet'))     # old checkpoints used the ImageNet defaults
         if not same_norm(norm, t_norm):
             if main_proc:
                 print(f'teacher was trained with input norm {t_norm}; the student uses {norm}: the teacher input is converted automatically')
@@ -152,6 +152,8 @@ def main():
             if mode == 'weights-only':
                 print('NOTE: weights-only checkpoint -> optimizer state restarts; the LR and KD (lam) schedules continue from '
                       f'epoch {start_epoch} (use --resume_epoch N to set it).')
+    if ck is None and main_proc:
+        print('fresh student run: starting at epoch 1 with randomly initialised weights')
     if ck is not None and mode == 'weights-only':
         m0 = evaluate(unwrap(student), val_loader, device, world=world)     # all processes take part
         if main_proc:
