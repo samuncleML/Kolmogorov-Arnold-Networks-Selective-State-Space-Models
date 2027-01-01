@@ -64,6 +64,8 @@ def parse():
                    help='when RESUMING: use this LR at the first resumed epoch and cosine-decay it to 1%% by the last epoch '
                         '(replaces the original schedule; the plan is saved in last.pth and kept on later resumes)')
     p.add_argument('--clip', type=float, default=1.0)
+    p.add_argument('--time_budget_h', type=float, default=0.0,
+                   help='wall-clock budget for THIS run in hours (0 = off): after each epoch the run stops cleanly (last.pth saved) if another epoch would not fit; resume later with --resume auto')
     p.add_argument('--run_epochs', type=int, default=0, help='stop cleanly after this many epochs in THIS run (0 = run to --epochs); resume later with --resume auto')
     p.add_argument('--log_every', type=int, default=20, help='print progress every N iterations (0 = off)')
     p.add_argument('--resume', default='', help="'' = fresh run | 'auto' = <output_dir>/<name>/last.pth if present | path to last.pth / student_best.pth / raw state_dict (e.g. train.py's model.pth)")
@@ -90,6 +92,7 @@ def lam_at(epoch, a):
 
 
 def main():
+    t_start = time.time()
     a = parse()
     rank, world, local, device = dist_setup()
     seed_all(a.seed + rank)
@@ -195,6 +198,7 @@ def main():
         return
 
     end_epoch = min(a.epochs, start_epoch + a.run_epochs) if a.run_epochs > 0 else a.epochs
+    epoch_times, last_done = [], start_epoch
     if main_proc:
         print(f'this run: epochs {start_epoch + 1} to {end_epoch} of {a.epochs}')
     for epoch in range(start_epoch, end_epoch):
@@ -246,10 +250,20 @@ def main():
                 torch.save({'model': unwrap(student).state_dict(), 'val': m, 'epoch': epoch + 1, 'args': vars(a), 'norm': norm},
                            os.path.join(out, 'student_best.pth'))
             save_last(os.path.join(out, 'last.pth'), student, opt, sched, scaler, epoch + 1, best, a, lr_plan, norm)
+        last_done = epoch + 1
+        epoch_times.append(time.time() - t0)
+        if a.time_budget_h > 0:
+            avg = sum(epoch_times) / len(epoch_times)
+            used = time.time() - t_start
+            over = 1.0 if used + 1.05 * avg > a.time_budget_h * 3600 else 0.0
+            if reduce_sum([over], device, world)[0] > 0:            # all processes must agree, or DDP would hang
+                if main_proc:
+                    print(f'time budget reached: {used / 3600:.2f} h used of {a.time_budget_h:.2f} h, about {avg / 60:.0f} min per epoch -> stopping after epoch {epoch + 1}.', flush=True)
+                break
     if main_proc:
         print(f'best student val IoU (per-image, lesion images): {best:.4f}')
-        if end_epoch < a.epochs:
-            print(f'stopped after epoch {end_epoch} of {a.epochs}: run again with --resume auto to continue.')
+        if last_done < a.epochs:
+            print(f'stopped after epoch {last_done} of {a.epochs}: run again with --resume auto to continue.')
     dist_cleanup()
 
 
